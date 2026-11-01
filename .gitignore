@@ -1,0 +1,10 @@
+# Build outputs
+NcaaOddsImporter/bin/
+NcaaOddsImporter/obj/
+
+# IDE
+.vs/
+*.user
+
+# macOS
+.DS_Store
