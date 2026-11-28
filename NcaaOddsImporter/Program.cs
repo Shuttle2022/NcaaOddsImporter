@@ -5,14 +5,54 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using DuckDB.NET.Data;
 
-if (args.Length != 1 || !DateOnly.TryParseExact(
+DateOnly fromDate;
+DateOnly? toDate;
+var runCurrentAndTomorrow = args.Length == 0;
+if (args.Length == 0)
+{
+	fromDate = DateOnly.FromDateTime(DateTime.UtcNow);
+	toDate = fromDate;
+}
+else if (args.Length == 1 && DateOnly.TryParseExact(
 		args[0],
+		"yyyyMMdd",
+		CultureInfo.InvariantCulture,
+		DateTimeStyles.None,
+		out fromDate))
+{
+	toDate = fromDate;
+}
+else if (args.Length == 2 && args[0] == "--from" && DateOnly.TryParseExact(
+		args[1],
 		"yyyy-MM-dd",
 		CultureInfo.InvariantCulture,
 		DateTimeStyles.None,
-		out var requestedDate))
+		out fromDate))
 {
-	Console.Error.WriteLine("Usage: NcaaOddsImporter <YYYY-MM-DD>");
+	toDate = null;
+}
+else if (args.Length == 4 && args[0] == "--from" && args[2] == "--to"
+	&& DateOnly.TryParseExact(
+		args[1],
+		"yyyy-MM-dd",
+		CultureInfo.InvariantCulture,
+		DateTimeStyles.None,
+		out var parsedFromDate)
+	&& DateOnly.TryParseExact(
+		args[3],
+		"yyyy-MM-dd",
+		CultureInfo.InvariantCulture,
+		DateTimeStyles.None,
+		out var parsedToDate)
+	&& parsedFromDate <= parsedToDate)
+{
+	fromDate = parsedFromDate;
+	toDate = parsedToDate;
+}
+else
+{
+	Console.Error.WriteLine(
+		"Usage: NcaaOddsImporter [YYYYMMDD] | --from YYYY-MM-DD [--to YYYY-MM-DD] (from must not be after to)");
 	return 2;
 }
 
@@ -31,10 +71,39 @@ try
 	await CloseDatabaseConnectionsAsync(databasePath);
 	using var httpClient = new HttpClient();
 	var apiKey = string.IsNullOrWhiteSpace(responseFile) ? ReadApiKey(databasePath) : null;
-	var events = string.IsNullOrWhiteSpace(responseFile)
-		? await FetchOddsAsync(httpClient, apiKey!, requestedDate)
-		: await ReadOddsFileAsync(responseFile);
-	_ = UpdateDatabase(databasePath, events, requestedDate);
+	if (!string.IsNullOrWhiteSpace(responseFile))
+	{
+		var events = await ReadOddsFileAsync(responseFile);
+		var summary = UpdateDatabase(databasePath, events, fromDate);
+		ReportImport(fromDate, toDate, events.Count, summary);
+		return 0;
+	}
+
+	if (runCurrentAndTomorrow)
+	{
+		var allRequestsSucceeded = true;
+		foreach (var requestDate in new[] { fromDate, fromDate.AddDays(1) })
+		{
+			try
+			{
+				var events = await FetchOddsAsync(httpClient, apiKey!, requestDate, null);
+				var summary = UpdateDatabase(databasePath, events, requestDate);
+				ReportImport(requestDate, requestDate, events.Count, summary);
+			}
+			catch (Exception exception)
+			{
+				Console.Error.WriteLine(
+					$"Failed to import odds for {requestDate:yyyy-MM-dd}: {exception.Message}");
+				allRequestsSucceeded = false;
+			}
+		}
+
+		return allRequestsSucceeded ? 0 : 1;
+	}
+
+	var requestedEvents = await FetchOddsAsync(httpClient, apiKey!, fromDate, toDate);
+	var importSummary = UpdateDatabase(databasePath, requestedEvents, fromDate);
+	ReportImport(fromDate, toDate, requestedEvents.Count, importSummary);
 
 	return 0;
 }
@@ -128,19 +197,19 @@ static string ReadApiKey(string databasePath)
 	connection.Open();
 	using var command = connection.CreateCommand();
 	command.CommandText = "SELECT apiKey FROM apiKeys WHERE apiKeyName = ?";
-	command.Parameters.Add(new DuckDBParameter { Value = "SPORTS_DATA_IO_API_KEY" });
+	command.Parameters.Add(new DuckDBParameter { Value = "ODDSAPI_API_TOKEN" });
 	using var reader = command.ExecuteReader();
 	if (!reader.Read() || reader.IsDBNull(0))
 	{
 		throw new InvalidOperationException(
-			"No SPORTS_DATA_IO_API_KEY value was found in the apiKeys table.");
+			"No ODDSAPI_API_TOKEN value was found in the apiKeys table.");
 	}
 
 	var apiKey = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture);
 	if (string.IsNullOrWhiteSpace(apiKey) || reader.Read())
 	{
 		throw new InvalidOperationException(
-			"SPORTS_DATA_IO_API_KEY must resolve to exactly one non-empty apiKey value.");
+			"ODDSAPI_API_TOKEN must resolve to exactly one non-empty apiKey value.");
 	}
 
 	return apiKey;
@@ -155,16 +224,35 @@ static async Task<List<OddsEvent>> ReadOddsFileAsync(string path)
 		?? [];
 }
 
-static async Task<List<OddsEvent>> FetchOddsAsync(HttpClient httpClient, string apiKey, DateOnly date)
+static async Task<List<OddsEvent>> FetchOddsAsync(
+	HttpClient httpClient,
+	string apiKey,
+	DateOnly fromDate,
+	DateOnly? toDate)
 {
-	var dateString = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-	using var response = await httpClient.GetAsync(
-		$"{SportsDataIOConstants.Endpoint}{dateString}?{SportsDataIOConstants.ApiKeyParameter}={Uri.EscapeDataString(apiKey)}");
+	var fromDateString = fromDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+	var parameters = new Dictionary<string, string>
+	{
+		["regions"] = "us",
+		["oddsFormat"] = "american",
+		["markets"] = "spreads,totals",
+		["commenceTimeFrom"] = $"{fromDateString}T06:00:00Z",
+		[OddsApiConstants.ApiKeyParameter] = apiKey
+	};
+	if (toDate is not null)
+	{
+		var endDateString = toDate.Value.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+		parameters["commenceTimeTo"] = $"{endDateString}T05:59:59Z";
+	}
+
+	var query = string.Join("&", parameters.Select(parameter =>
+		$"{parameter.Key}={Uri.EscapeDataString(parameter.Value)}"));
+	using var response = await httpClient.GetAsync($"{OddsApiConstants.Endpoint}?{query}");
 	if (!response.IsSuccessStatusCode)
 	{
 		var responseBody = await response.Content.ReadAsStringAsync();
 		throw new InvalidOperationException(
-			$"SportsDataIO returned {(int)response.StatusCode} ({response.StatusCode}): {responseBody}");
+			$"The Odds API returned {(int)response.StatusCode} ({response.StatusCode}): {responseBody}");
 	}
 
 	await using var responseStream = await response.Content.ReadAsStreamAsync();
@@ -174,7 +262,7 @@ static async Task<List<OddsEvent>> FetchOddsAsync(HttpClient httpClient, string 
 		?? [];
 }
 
-static int UpdateDatabase(
+static ImportSummary UpdateDatabase(
 	string databasePath,
 	IReadOnlyList<OddsEvent> events,
 	DateOnly requestedDate)
@@ -182,31 +270,53 @@ static int UpdateDatabase(
 	using var connection = new DuckDBConnection($"DataSource={databasePath}");
 	connection.Open();
 
-	var teamIds = new Dictionary<long, long?>();
+	var teamIds = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
 	var updatedCount = 0;
+	var eventsWithoutUsableOdds = 0;
 
 	foreach (var game in events)
 	{
-		var awayTeamId = FindTeamId(connection, teamIds, game.AwayTeamId);
-		var homeTeamId = FindTeamId(connection, teamIds, game.HomeTeamId);
-		if (awayTeamId is null || homeTeamId is null)
-		{
-			Console.Error.WriteLine(
-				$"Skipping SportsDataIO game {game.AwayTeamId} at {game.HomeTeamId}: a team ID did not resolve uniquely.");
-			continue;
-		}
+		var eventDate = game.CommenceTime is { } commenceTime
+			? DateOnly.FromDateTime(commenceTime.UtcDateTime)
+			: requestedDate;
+		var awayTeamId = FindTeamId(connection, teamIds, game.AwayTeam);
+		var homeTeamId = FindTeamId(connection, teamIds, game.HomeTeam);
 
 		var odds = ExtractOdds(game);
 		if (odds.IsEmpty)
 		{
+			eventsWithoutUsableOdds++;
 			continue;
 		}
 
-		var match = FindGameSummary(connection, awayTeamId.Value, homeTeamId.Value, requestedDate);
+		GameSummaryMatch? match;
+		if (awayTeamId is not null && homeTeamId is not null)
+		{
+			match = FindGameSummary(connection, awayTeamId.Value, homeTeamId.Value, eventDate);
+		}
+		else
+		{
+			var knownTeamId = awayTeamId ?? homeTeamId;
+			if (knownTeamId is null)
+			{
+				Console.Error.WriteLine(
+					$"Skipping odds API game {game.AwayTeam} at {game.HomeTeam}: neither team name resolved uniquely.");
+				continue;
+			}
+
+			var knownTeamIsHome = homeTeamId is not null;
+			match = FindGameSummaryByTeam(
+				connection,
+				knownTeamId.Value,
+				knownTeamIsHome,
+				eventDate);
+			odds = odds.WithMissingTeamSpread(knownTeamIsHome);
+		}
+
 		if (match is null)
 		{
 			Console.Error.WriteLine(
-				$"Skipping SportsDataIO game {game.AwayTeamId} at {game.HomeTeamId}: no unique game_summary row within one day of {requestedDate:yyyy-MM-dd}.");
+			$"Skipping odds API game {game.AwayTeam} at {game.HomeTeam}: no unique matching game_summary row within one day of {eventDate:yyyy-MM-dd}.");
 			continue;
 		}
 
@@ -223,22 +333,39 @@ static int UpdateDatabase(
 		updatedCount++;
 	}
 
-	return updatedCount;
+	return new ImportSummary(updatedCount, eventsWithoutUsableOdds);
+}
+
+static void ReportImport(
+	DateOnly fromDate,
+	DateOnly? toDate,
+	int eventCount,
+	ImportSummary summary)
+{
+	var dateDescription = toDate is null
+		? $"from {fromDate:yyyy-MM-dd} onward"
+		: fromDate == toDate.Value
+			? fromDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+			: $"{fromDate:yyyy-MM-dd} through {toDate:yyyy-MM-dd}";
+	Console.WriteLine(
+		$"{dateDescription}: received {eventCount} event(s); " +
+		$"{summary.EventsWithoutUsableOdds} had no complete spreads/totals; " +
+		$"updated {summary.UpdatedCount} game row(s).");
 }
 
 static long? FindTeamId(
 	DuckDBConnection connection,
-	IDictionary<long, long?> cache,
-	long sportsDataIOId)
+	IDictionary<string, long?> cache,
+	string teamName)
 {
-	if (cache.TryGetValue(sportsDataIOId, out var cachedId))
+	if (cache.TryGetValue(teamName, out var cachedId))
 	{
 		return cachedId;
 	}
 
 	using var command = connection.CreateCommand();
-	command.CommandText = "SELECT espnID FROM teams WHERE sportsDataIOID = ?";
-	command.Parameters.Add(new DuckDBParameter { Value = sportsDataIOId });
+	command.CommandText = "SELECT espnID FROM teams WHERE lower(trim(oddsAPITeamName)) = lower(trim(?))";
+	command.Parameters.Add(new DuckDBParameter { Value = teamName });
 	using var reader = command.ExecuteReader();
 
 	long? teamId = null;
@@ -251,7 +378,7 @@ static long? FindTeamId(
 		}
 	}
 
-	cache[sportsDataIOId] = teamId;
+	cache[teamName] = teamId;
 	return teamId;
 }
 
@@ -302,6 +429,51 @@ static GameSummaryMatch? FindGameSummary(
 	return match;
 }
 
+static GameSummaryMatch? FindGameSummaryByTeam(
+	DuckDBConnection connection,
+	long teamId,
+	bool knownTeamIsHome,
+	DateOnly eventDate)
+{
+	using var command = connection.CreateCommand();
+	command.CommandText = """
+		SELECT event_id, event_date, away_team_id, home_team_id
+		FROM game_summary
+		WHERE (away_team_id = ? OR home_team_id = ?)
+		  AND event_date BETWEEN ? AND ?
+		ORDER BY abs(date_diff('day', event_date, ?)), event_date DESC
+		""";
+	command.Parameters.Add(new DuckDBParameter { Value = teamId });
+	command.Parameters.Add(new DuckDBParameter { Value = teamId });
+	command.Parameters.Add(new DuckDBParameter { Value = eventDate.AddDays(-1).ToDateTime(TimeOnly.MinValue) });
+	command.Parameters.Add(new DuckDBParameter { Value = eventDate.AddDays(1).ToDateTime(TimeOnly.MinValue) });
+	command.Parameters.Add(new DuckDBParameter { Value = eventDate.ToDateTime(TimeOnly.MinValue) });
+
+	using var reader = command.ExecuteReader();
+	if (!reader.Read())
+	{
+		return null;
+	}
+
+	var matchDate = DateOnly.FromDateTime(reader.GetDateTime(1));
+	var match = new GameSummaryMatch(
+		reader.GetInt64(0),
+		matchDate,
+		SidesReversed: (reader.GetInt64(3) == teamId) != knownTeamIsHome);
+	var bestDistance = Math.Abs(matchDate.DayNumber - eventDate.DayNumber);
+	if (reader.Read())
+	{
+		var nextDate = DateOnly.FromDateTime(reader.GetDateTime(1));
+		var nextDistance = Math.Abs(nextDate.DayNumber - eventDate.DayNumber);
+		if (nextDistance == bestDistance)
+		{
+			return null;
+		}
+	}
+
+	return match;
+}
+
 static void UpdateOdds(DuckDBConnection connection, long eventId, OddsLines odds)
 {
 	var assignments = new List<string>();
@@ -310,19 +482,19 @@ static void UpdateOdds(DuckDBConnection connection, long eventId, OddsLines odds
 	if (odds.AwayPointSpread is not null)
 	{
 		assignments.Add("away_point_spread = ?");
-		command.Parameters.Add(new DuckDBParameter { Value = odds.AwayPointSpread });
+		command.Parameters.Add(new DuckDBParameter { Value = FormatPoint(odds.AwayPointSpread) });
 	}
 
 	if (odds.HomePointSpread is not null)
 	{
 		assignments.Add("home_point_spread = ?");
-		command.Parameters.Add(new DuckDBParameter { Value = odds.HomePointSpread });
+		command.Parameters.Add(new DuckDBParameter { Value = FormatPoint(odds.HomePointSpread) });
 	}
 
 	if (odds.OverUnder is not null)
 	{
 		assignments.Add("over_under = ?");
-		command.Parameters.Add(new DuckDBParameter { Value = odds.OverUnder });
+		command.Parameters.Add(new DuckDBParameter { Value = FormatPoint(odds.OverUnder) });
 	}
 
 	command.Parameters.Add(new DuckDBParameter { Value = eventId });
@@ -335,50 +507,114 @@ static string? FormatPoint(decimal? point) =>
 
 static OddsLines ExtractOdds(OddsEvent game)
 {
-	var odds = game.PregameOdds ?? [];
-	var selectedOdds = odds.FirstOrDefault(gameOdd =>
-		string.Equals(gameOdd.Sportsbook, "Consensus", StringComparison.OrdinalIgnoreCase)
-		&& !gameOdd.IsEmpty)
-		?? odds.FirstOrDefault(gameOdd => !gameOdd.IsEmpty);
+	var bookmakers = game.Bookmakers ?? [];
+	foreach (var preferredKey in new[] { "fanudel", "fanduel", "draftkings", "betmgm" })
+	{
+		var preferredBookmaker = bookmakers.FirstOrDefault(bookmaker =>
+			string.Equals(bookmaker.Key, preferredKey, StringComparison.OrdinalIgnoreCase)
+			&& TryExtractOdds(game, bookmaker, out _));
+		if (preferredBookmaker is not null
+			&& TryExtractOdds(game, preferredBookmaker, out var preferredOdds))
+		{
+			return preferredOdds;
+		}
+	}
 
-	return new OddsLines(
-		FormatPoint(selectedOdds?.AwayPointSpread),
-		FormatPoint(selectedOdds?.HomePointSpread),
-		FormatPoint(selectedOdds?.OverUnder));
+	foreach (var bookmaker in bookmakers)
+	{
+		if (TryExtractOdds(game, bookmaker, out var odds))
+		{
+			return odds;
+		}
+	}
+
+	return new OddsLines(null, null, null);
+}
+
+static bool TryExtractOdds(OddsEvent game, Bookmaker bookmaker, out OddsLines odds)
+{
+	var spreads = bookmaker.Markets?.FirstOrDefault(market =>
+		string.Equals(market.Key, "spreads", StringComparison.OrdinalIgnoreCase));
+	var totals = bookmaker.Markets?.FirstOrDefault(market =>
+		string.Equals(market.Key, "totals", StringComparison.OrdinalIgnoreCase));
+	var awaySpread = spreads?.Outcomes?.FirstOrDefault(outcome =>
+		string.Equals(outcome.Name, game.AwayTeam, StringComparison.OrdinalIgnoreCase))?.Point;
+	var homeSpread = spreads?.Outcomes?.FirstOrDefault(outcome =>
+		string.Equals(outcome.Name, game.HomeTeam, StringComparison.OrdinalIgnoreCase))?.Point;
+	var overUnder = totals?.Outcomes?.FirstOrDefault(outcome =>
+		string.Equals(outcome.Name, "Over", StringComparison.OrdinalIgnoreCase))?.Point;
+
+	if (awaySpread is null || homeSpread is null || overUnder is null)
+	{
+		odds = new OddsLines(null, null, null);
+		return false;
+	}
+
+	odds = new OddsLines(awaySpread, homeSpread, overUnder);
+	return true;
 }
 
 sealed class OddsEvent
 {
-	[JsonPropertyName("AwayTeamId")]
-	public long AwayTeamId { get; set; }
+	[JsonPropertyName("commence_time")]
+	public DateTimeOffset? CommenceTime { get; set; }
 
-	[JsonPropertyName("HomeTeamId")]
-	public long HomeTeamId { get; set; }
+	[JsonPropertyName("away_team")]
+	public string AwayTeam { get; set; } = "";
 
-	[JsonPropertyName("PregameOdds")]
-	public List<GameOdd>? PregameOdds { get; set; }
+	[JsonPropertyName("home_team")]
+	public string HomeTeam { get; set; } = "";
+
+	[JsonPropertyName("bookmakers")]
+	public List<Bookmaker>? Bookmakers { get; set; }
 }
 
-sealed class GameOdd
+sealed class Bookmaker
 {
-	[JsonPropertyName("Sportsbook")]
-	public string Sportsbook { get; set; } = "";
+	[JsonPropertyName("key")]
+	public string Key { get; set; } = "";
 
-	[JsonPropertyName("AwayPointSpread")]
-	public decimal? AwayPointSpread { get; set; }
-
-	[JsonPropertyName("HomePointSpread")]
-	public decimal? HomePointSpread { get; set; }
-
-	[JsonPropertyName("OverUnder")]
-	public decimal? OverUnder { get; set; }
-
-	public bool IsEmpty => AwayPointSpread is null && HomePointSpread is null && OverUnder is null;
+	[JsonPropertyName("markets")]
+	public List<OddsMarket>? Markets { get; set; }
 }
 
-sealed record OddsLines(string? AwayPointSpread, string? HomePointSpread, string? OverUnder)
+sealed class OddsMarket
+{
+	[JsonPropertyName("key")]
+	public string Key { get; set; } = "";
+
+	[JsonPropertyName("outcomes")]
+	public List<OddsOutcome>? Outcomes { get; set; }
+}
+
+sealed class OddsOutcome
+{
+	[JsonPropertyName("name")]
+	public string Name { get; set; } = "";
+
+	[JsonPropertyName("point")]
+	public decimal? Point { get; set; }
+}
+
+sealed record OddsLines(decimal? AwayPointSpread, decimal? HomePointSpread, decimal? OverUnder)
 {
 	public bool IsEmpty => AwayPointSpread is null && HomePointSpread is null && OverUnder is null;
+
+	public OddsLines WithMissingTeamSpread(bool knownTeamIsHome)
+	{
+		var knownTeamSpread = knownTeamIsHome ? HomePointSpread : AwayPointSpread;
+		knownTeamSpread ??= -(knownTeamIsHome ? AwayPointSpread : HomePointSpread);
+		if (knownTeamSpread is null)
+		{
+			return this;
+		}
+
+		return knownTeamIsHome
+			? this with { AwayPointSpread = -knownTeamSpread }
+			: this with { HomePointSpread = -knownTeamSpread };
+	}
 }
 
 sealed record GameSummaryMatch(long EventId, DateOnly EventDate, bool SidesReversed);
+
+sealed record ImportSummary(int UpdatedCount, int EventsWithoutUsableOdds);

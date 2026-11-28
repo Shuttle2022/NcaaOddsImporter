@@ -1,5 +1,5 @@
-internal static class SportsDataIOConstants
+internal static class OddsApiConstants
 {
-	public const string Endpoint = "https://api.sportsdata.io/api/cbb/odds/json/GameOddsByDate/";
-	public const string ApiKeyParameter = "key";
+	public const string Endpoint = "https://api.the-odds-api.com/v4/sports/basketball_ncaab/odds/";
+	public const string ApiKeyParameter = "apiKey";
 }
